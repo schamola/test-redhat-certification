@@ -1,0 +1,33 @@
+---
+# Runs Red Hat's Automation Hub certification checks (galaxy-importer,
+# ansible-lint --profile=production, ansible-test sanity) using the
+# reusable workflow from:
+# https://github.com/ansible-collections/partner-certification-checker
+#
+# The reusable workflow is pinned to an exact release tag for supply
+# chain security. Bump the tag when new checker releases come out.
+name: run ibm.power_aix collection certification checks
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [dev-collection]
+  # Run on every push to any branch, including newly created ones
+  push:
+    branches: ['**']
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+concurrency:
+  group: cert-ver-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  certification:
+    uses: ansible-collections/partner-certification-checker/.github/workflows/certification-reusable.yml@v7.0.0 # zizmor: ignore[unpinned-uses]
+    # Optional inputs, see:
+    # https://github.com/ansible-collections/partner-certification-checker#tested-ansible-core-branches-and-python-versions
+    # with:
+    #   skip-sanity-versions: 'stable-2.16'

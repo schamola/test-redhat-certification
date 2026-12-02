@@ -1,0 +1,13 @@
+---
+# ansible-lint config used by the Automation Hub certification checks
+# (.github/workflows/certification.yml). Excludes content that is not
+# shipped in the collection tarball (see build_ignore in galaxy.yml).
+profile: production
+
+exclude_paths:
+  - .ansible
+  - .github
+  - builds
+  - devops
+  - docs
+  - tests/unit

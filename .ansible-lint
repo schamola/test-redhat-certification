@@ -11,3 +11,8 @@ exclude_paths:
   - devops
   - docs
   - tests
+
+# Same as Red Hat's recommended certification .ansible-lint
+# (partner-certification-requirements/docs/.ansible-lint)
+warn_list:
+  - no-log-password

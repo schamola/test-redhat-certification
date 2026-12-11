@@ -1,0 +1,9 @@
+---
+# Opens a pull request in this repository when a new release of
+# ansible-collections/partner-certification-checker is published.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

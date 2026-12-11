@@ -62,20 +62,35 @@ options:
   save_report:
     description:
     - Specifies to save the FLRTVC report in file 'I(path)/flrtvc.txt'.
+    - This is the compact report, or the full report when I(verbose=true).
     type: bool
     default: no
   verbose:
     description:
-    - Generate full FLRTVC reporting (verbose mode).
-    - It runs the FLRTVC script a second time to save the full report into file. So this option
-      impacts the execution performance.
+    - Generate full FLRTVC reporting (verbose mode) in the saved report.
+    - Only used together with I(save_report=true); without it this option has no effect.
+    - It runs the FLRTVC script a second time with the C(-v) flag to save the full report into the
+      file. So this option impacts the execution performance.
+    - The report returned in the results is always the compact one.
     type: bool
     default: no
   force:
     description:
-    - Specifies to remove currently installed ifix before running the FLRTVC script.
+    - Specifies to remove currently installed ifix before installing new fixes.
+    - Which ifixes are removed is controlled by I(force_scope).
     type: bool
     default: no
+  force_scope:
+    description:
+    - Selects which installed ifixes are removed when I(force=true).
+    - C(all) removes all installed ifixes before running the FLRTVC script (historical behavior).
+    - C(blocking) removes only the installed ifixes that prevent the installation of a fix
+      selected by FLRTVC, i.e. ifixes locking a file of a new ifix or locking a fileset that an
+      installp update has to upgrade. Other installed ifixes are kept.
+    - Ignored when I(force=false).
+    type: str
+    choices: [ all, blocking ]
+    default: all
   clean:
     description:
     - Cleanup working directory 'I(path)/work' with all temporary and downloaded files
@@ -162,6 +177,13 @@ EXAMPLES = r'''
     force: false
     clean: false
 
+- name: Install security patches, removing only the installed ifixes that block them
+  flrtvc:
+    apar: sec
+    path: /usr/sys/inst.images
+    force: true
+    force_scope: blocking
+
 - name: Install patches from local patch server
   flrtvc:
     apar: sec
@@ -230,6 +252,14 @@ meta:
             type: list
             elements: str
             sample: see sample of meta
+        removed_efixes:
+            description:
+            - Labels of the installed efixes removed because of I(force).
+            - With I(force_scope=blocking), only the efixes blocking a fix to install.
+            returned: if efixes were removed
+            type: list
+            elements: str
+            sample: ['IJ12345s1a']
         install:
             description: List of epkgs actually installed on the system.
             returned: if install succeeds
@@ -480,7 +510,6 @@ def remove_efix():
         True if remove succeeded
         False otherwise
     """
-    res = True
     module.debug('Removing all installed efix')
 
     # List epkg on the system
@@ -506,6 +535,21 @@ def remove_efix():
         del epkgs[0:2]
     epkgs = list(set(epkgs))
 
+    return remove_efix_labels(epkgs)
+
+
+def remove_efix_labels(epkgs):
+    """
+    Remove the efixes with the given labels
+    args:
+        epkgs (list): The list of efix labels to remove
+    note:
+        Removed labels are added to results['meta']['removed_efixes']
+    return:
+        True if all removals succeeded
+        False otherwise
+    """
+    res = True
     # Remove each epkg from their label
     for epkg in epkgs:
         cmd = ['/usr/sbin/emgr', '-r', '-L', epkg]
@@ -521,6 +565,8 @@ def remove_efix():
                     msg = f'efix {msg_efix} removed, please check if you want to reinstall it'
                     module.log(msg)
                     results['meta']['messages'].append(msg)
+                    results['meta'].setdefault('removed_efixes', []).append(msg_efix)
+                    results['changed'] = True
                 else:
                     msg = f'Cannot remove efix {msg_efix}, see logs for details'
                     module.log(msg)
@@ -587,7 +633,7 @@ def to_utc_epoch(date):
     return (sec_from_epoch, msg)
 
 
-def check_epkgs(epkg_list, lpps, efixes):
+def check_epkgs(epkg_list, lpps, efixes, blockers=None):
     """
     For each epkg get the label, packaging date, filset and check prerequisites
     based on fileset current level and build a list ordered by packaging date
@@ -599,6 +645,8 @@ def check_epkgs(epkg_list, lpps, efixes):
         epkg_list (list): The list of efixes to check
         lpps      (dict): The current lpps levels
         efixes    (dict): The current efixes info
+        blockers   (set): Optional, if given it is filled with the labels of the installed
+                          efixes locking files of an epkg that is otherwise installable
     returns:
         The list of epkg to install (ordered by packaging date)
         The list of epkg to rejected with the reason (ordered by label)
@@ -678,15 +726,25 @@ def check_epkgs(epkg_list, lpps, efixes):
 
             # match and convert prerequisite levels
             # line like: "bos.net.tcp.server 7.1.3.0 7.1.3.49"
-            match = re.match(r'^(\S+)\s+([\d+\.]+)\s+([\d+\.]+)\s*?$', line)
+            # or with the requisite type: "bos.esagent 7.3.4.2 7.3.4.2 PREREQ"
+            # Per the epkg documentation, a level can be NONE (no minimum or
+            # no maximum) and the type is PREREQ (default, fileset must be
+            # installed within the levels) or IFREQ (levels only checked when
+            # the fileset is installed).
+            match = re.match(r'^(\S+)\s+([\d+\.]+|NONE)\s+([\d+\.]+|NONE)(?:\s+(PREREQ|IFREQ))?\s*?$', line)
             if match is None:
                 continue
-            (prereq, minlvl, maxlvl) = match.groups()
+            (prereq, minlvl, maxlvl, reqtype) = match.groups()
+            reqtype = reqtype or 'PREREQ'
             epkg['prereq'][prereq] = {}
             epkg['prereq'][prereq]['minlvl'] = minlvl
             epkg['prereq'][prereq]['maxlvl'] = maxlvl
+            epkg['prereq'][prereq]['type'] = reqtype
 
             # parsing done
+            if reqtype == 'IFREQ' and prereq not in lpps:
+                continue  # only a requisite when the fileset is installed
+
             # check filseset prerequisite is present
             if prereq not in lpps:
                 log_epkg_path = os.path.basename(epkg['path'])
@@ -694,10 +752,10 @@ def check_epkgs(epkg_list, lpps, efixes):
                 module.log(f'{log_epkg_path}: prerequisite missing: {prereq}')
                 break  # stop parsing
 
-            # check filseset prerequisite is present
-            minlvl_i = list(map(int, epkg['prereq'][prereq]['minlvl'].split('.')))
-            maxlvl_i = list(map(int, epkg['prereq'][prereq]['maxlvl'].split('.')))
-            if lpps[prereq]['int'] < minlvl_i or lpps[prereq]['int'] > maxlvl_i:
+            # check filseset prerequisite levels, NONE means no limit
+            too_low = minlvl != 'NONE' and lpps[prereq]['int'] < list(map(int, minlvl.split('.')))
+            too_high = maxlvl != 'NONE' and lpps[prereq]['int'] > list(map(int, maxlvl.split('.')))
+            if too_low or too_high:
                 msg_path = os.path.basename(epkg['path'])
                 msg_minlvl = epkg['prereq'][prereq]['minlvl']
                 msg_str = lpps[prereq]['str']
@@ -711,14 +769,27 @@ def check_epkgs(epkg_list, lpps, efixes):
             epkgs_reject.append(epkg['reject'])
             continue
 
+        # skip an efix that is already installed: it is not to install again and
+        # its own installed copy must not be seen as blocking it (force_scope: blocking)
+        if epkg['label'] and epkg['label'] in efixes:
+            msg_path = os.path.basename(epkg['path'])
+            msg_label = epkg['label']
+            reject_msg = f'{msg_path}: efix {msg_label} is already installed'
+            epkg['reject'] = reject_msg
+            module.log(f'reject {reject_msg}')
+            epkgs_reject.append(reject_msg)
+            continue
+
         # check file locked by efix already installed
         for file in epkg['files']:
             if file in locked_files:
                 msg_files = locked_files[file]
+                if blockers is not None:
+                    blockers.add(msg_files)
                 msg_path = os.path.basename(epkg['path'])
                 results['meta']['messages'].append(f'installed efix {msg_files} is locking {file} preventing the '
                                                    f'installation of {msg_path}, remove it manually or set the '
-                                                   '"force" option.')
+                                                   '"force_scope: blocking" option.')
                 reject_msg = f'{msg_path}: installed efix {msg_files} is locking {file}'
                 epkg['reject'] = reject_msg
                 module.log(f'reject {reject_msg}')
@@ -964,13 +1035,15 @@ def run_emgr(f_efix):
         return False
 
 
-def run_flrtvc(flrtvc_path, params, force):
+def run_flrtvc(flrtvc_path, params, force, force_scope='all'):
     """
     Use the flrtvc script on target system to get the
     args:
         flrtvc_path (str): The path to the flrtvc script to run
         params     (dict): The parameters to pass to flrtvc command
         force      (bool): The flag to automatically remove efixes
+        force_scope (str): 'all' removes all efixes now, 'blocking' defers the removal
+                           of the efixes blocking the fixes to install
     note:
         Create and build results['meta']['report']
     return:
@@ -978,7 +1051,7 @@ def run_flrtvc(flrtvc_path, params, force):
         False otherwise
     """
 
-    if force:
+    if force and force_scope == 'all':
         remove_efix()
 
     # Run 'lslpp -Lcq' on the system and save to file
@@ -1098,13 +1171,29 @@ def run_parser(report, localpatchserver, localpatchpath):
     results['meta'].update({'parse': rows})
 
 
-def run_downloader(urls, dst_path, resize_fs=True):
+def find_epkgs(path):
+    """
+    Find the efix packages below a directory
+    args:
+        path (str): The directory to search (recursively)
+    return:
+        The sorted list of absolute paths of the *.epkg.Z files found
+    """
+    epkgs = []
+    for root, _dirs, files in os.walk(path):
+        epkgs.extend(os.path.abspath(os.path.join(root, f)) for f in files if f.endswith('.epkg.Z'))
+    return sorted(epkgs)
+
+
+def run_downloader(urls, dst_path, resize_fs=True, blockers=None):
     """
     Download URLs and check efixes
     args:
         urls      (list): The list of URLs to download
         dst_path   (str): Path directory where to download
         resize_fs (bool): Increase the filesystem size if needed
+        blockers   (set): Optional, filled with the labels of installed efixes blocking
+                          the installation of downloaded epkgs
     note:
         Create and build
             results['meta']['discover']
@@ -1177,8 +1266,15 @@ def run_downloader(urls, dst_path, resize_fs=True):
                         module.log(f'EXCEPTION {exc}')
                         results['meta']['messages'].append(msg)
                 elif tarfile.is_tarfile(dst):
+                    tar_roots = set()
                     try:
                         with tarfile.open(dst, mode='r', encoding="utf-8") as tar:
+
+                            # top level directories of this tar, the only ones of tardir to scan
+                            # below: tardir is shared with the other URLs and kept between runs
+                            # when clean is false, so it can hold content FLRTVC did not select
+                            tar_roots.update(os.path.normpath(name).split(os.sep)[0] for name in tar.getnames())
+                            tar_roots.difference_update({'.', '', '..'})
 
                             # find all epkg in tar file
                             epkgs = [epkg for epkg in tar.getnames() if re.search(r'(\b[\w.-]+.epkg.Z\b)$', epkg)]
@@ -1219,10 +1315,10 @@ def run_downloader(urls, dst_path, resize_fs=True):
                                     module.log(msg)
                                     results['meta']['messages'].append(msg)
 
-                        # Process nested tar files for installp packages
+                        # Process nested tar files for efixes and installp packages
                         # Skip if already processed (avoids duplicate work when multiple URLs point to same tardir)
                         if os.path.exists(tar_dir):
-                            for subdir in os.listdir(tar_dir):
+                            for subdir in sorted(tar_roots):
                                 subdir_path = os.path.join(tar_dir, subdir)
 
                                 # Skip if already processed
@@ -1298,9 +1394,9 @@ def run_downloader(urls, dst_path, resize_fs=True):
                                         module.log(msg)
                                         results['meta']['messages'].append(msg)
 
-                                # Now look for installp packages in nested directories
+                                # Now look for efixes and installp packages in nested directories
                                 # Only check directories whose parent tar extracted successfully
-                                for nested_dir in os.listdir(subdir_path):
+                                for nested_dir in sorted(os.listdir(subdir_path)):
                                     nested_dir_path = os.path.join(subdir_path, nested_dir)
                                     if not os.path.isdir(nested_dir_path):
                                         continue
@@ -1311,6 +1407,18 @@ def run_downloader(urls, dst_path, resize_fs=True):
                                     if parent_tar in failed_extractions or parent_tar2 in failed_extractions:
                                         module.debug(f'Skipping {nested_dir_path}: parent tar extraction failed')
                                         continue
+
+                                    # Nested tars can hold efixes too (e.g. aix_vios_advisory2.tar:
+                                    # esagent.tar, nfs4.tar, ... each with *.epkg.Z files). The
+                                    # top-level tar listing does not show them, so add them here
+                                    # for the prerequisite check and installation.
+                                    nested_epkgs = find_epkgs(nested_dir_path)
+                                    for epkg_path in nested_epkgs:
+                                        if epkg_path not in out['download']:
+                                            out['discover'].append(os.path.relpath(epkg_path, tar_dir))
+                                            out['download'].append(epkg_path)
+                                    if nested_epkgs:
+                                        module.debug(f'found {len(nested_epkgs)} epkg.Z file in {nested_dir_path}')
 
                                     # Check if directory contains installp filesets using installp -ld
                                     cmd = ['/usr/sbin/installp', '-ld', nested_dir_path]
@@ -1364,8 +1472,106 @@ def run_downloader(urls, dst_path, resize_fs=True):
     curr_efixes = parse_emgr()
 
     # check prerequisite
-    (out['check'], out['reject']) = check_epkgs(out['download'], lpps_lvl, curr_efixes)
+    (out['check'], out['reject']) = check_epkgs(out['download'], lpps_lvl, curr_efixes, blockers)
     results['meta'].update(out)
+
+
+def level_to_int(level):
+    """
+    Convert a fileset level string (like 7.3.1.2 or 7.3.1-2) into a list of int
+    args:
+        level (str): The level string
+    return:
+        The list of int (non numeric parts are ignored)
+    """
+    res = []
+    for version in re.sub(r'-', '.', level.strip()).split('.'):
+        match = re.match(r'^(\d+)', version)
+        if match:
+            res.append(int(match.group(1)))
+    return res
+
+
+def get_installp_filesets(installp_dir):
+    """
+    List the filesets and levels provided by an installp directory
+    args:
+        installp_dir (str): The directory containing installp filesets
+    return:
+        The dictionary {fileset: level} (empty on error)
+    """
+    cmd = ['/usr/sbin/installp', '-L', '-d', installp_dir]
+    rc, stdout, stderr = module.run_command(cmd)
+    if rc != 0:
+        module.log(f'cmd:{cmd} failed rc={rc} stdout:{stdout} stderr:{stderr}')
+        return {}
+    filesets = {}
+    for line in stdout.splitlines():
+        # colon separated: package:fileset:level:...
+        if not line or line.startswith('#'):
+            continue
+        fields = line.split(':')
+        if len(fields) > 2 and fields[1]:
+            filesets[fields[1]] = fields[2]
+    return filesets
+
+
+def find_installp_blockers(installp_dirs, efixes, lpps):
+    """
+    Find the installed efixes locking a fileset that installp updates have to upgrade.
+    Only filesets installed on the system at a lower level than the one provided
+    are considered, an efix on a fileset that is not upgraded is not blocking.
+    args:
+        installp_dirs (list): The installp directories
+        efixes        (dict): The current efixes info (see parse_emgr)
+        lpps          (dict): The current lpps levels (see parse_lpps_info)
+    return:
+        The set of blocking efix labels
+    """
+    blockers = set()
+    for installp_dir in installp_dirs:
+        filesets = set()
+        for fileset, level in get_installp_filesets(installp_dir).items():
+            if fileset in lpps and level_to_int(level) > lpps[fileset]['int']:
+                filesets.add(fileset)
+        if not filesets:
+            continue
+        for label, info in efixes.items():
+            if filesets.intersection(info['packages']):
+                blockers.add(label)
+    return blockers
+
+
+def remove_blocking_efix(blockers):
+    """
+    Remove only the installed efixes that block the installation of selected fixes,
+    then check again the downloaded epkgs now that locks are released.
+    args:
+        blockers (set): Labels of the installed efixes to remove
+    note:
+        Update results['meta']['check'] and results['meta']['reject']
+    return:
+        True if removals succeeded (or nothing to remove)
+        False otherwise
+    """
+    if not blockers:
+        module.debug('No installed efix blocks the fixes to install')
+        return True
+
+    module.debug(f'Removing blocking efixes: {sorted(blockers)}')
+    res = remove_efix_labels(sorted(blockers))
+
+    # Refresh the efix list and check the downloaded epkgs again
+    emgr_file = os.path.join(workdir, 'emgr.txt')
+    if os.path.exists(emgr_file):
+        os.remove(emgr_file)
+    run_emgr(emgr_file)
+    wait_all()  # run_emgr is threaded, wait for emgr.txt to be written
+    if os.path.exists(emgr_file) and results['meta'].get('download'):
+        (check, reject) = check_epkgs(results['meta']['download'], parse_lpps_info(), parse_emgr())
+        results['meta']['check'] = check
+        results['meta']['reject'] = reject
+    return res
 
 
 def run_installer(epkgs, dst_path, resize_fs=True):
@@ -1462,6 +1668,7 @@ def main():
             save_report=dict(required=False, type='bool', default=False),
             verbose=dict(required=False, type='bool', default=False),
             force=dict(required=False, type='bool', default=False),
+            force_scope=dict(required=False, type='str', choices=['all', 'blocking'], default='all'),
             clean=dict(required=False, type='bool', default=False),
             check_only=dict(required=False, type='bool', default=False),
             download_only=dict(required=False, type='bool', default=False),
@@ -1507,6 +1714,7 @@ def main():
                      'verbose': module.params['verbose'],
                      'proxy_server': module.params['proxy_server']}
     force = module.params['force']
+    force_scope = module.params['force_scope']
     clean = module.params['clean']
     check_only = module.params['check_only']
     download_only = module.params['download_only']
@@ -1556,7 +1764,7 @@ def main():
     # Run flrtvc script
     # ===========================================
     module.debug('*** REPORT ***')
-    if not run_flrtvc(flrtvc_path, flrtvc_params, force):
+    if not run_flrtvc(flrtvc_path, flrtvc_params, force, force_scope):
         msg = 'Failed to get vulnerabilities report, system will not be updated'
         results['msg'] = msg
         if clean and os.path.exists(workdir):
@@ -1579,7 +1787,8 @@ def main():
     # Download and check efixes
     # ===========================================
     module.debug('*** DOWNLOAD ***')
-    run_downloader(results['meta']['parse'], workdir, resize_fs)
+    blockers = set()
+    run_downloader(results['meta']['parse'], workdir, resize_fs, blockers)
 
     if download_only:
         if clean and os.path.exists(workdir):
@@ -1591,6 +1800,12 @@ def main():
     # Install installp packages discovered during download
     # ===========================================
     module.debug('*** INSTALLP ***')
+    if force and force_scope == 'blocking':
+        # Only remove the installed efixes that block what we are going to install
+        blockers.update(find_installp_blockers(results['meta'].get('installp', []), parse_emgr(), parse_lpps_info()))
+        if not remove_blocking_efix(blockers):
+            msg = 'Failed to remove some blocking efixes, please check meta and log data.'
+            results['meta']['messages'].append(msg)
     for installp_dir in results['meta'].get('installp', []):
         module.debug(f'Checking installp prerequisites for {installp_dir}')
 

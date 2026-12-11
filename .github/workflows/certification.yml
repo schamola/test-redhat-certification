@@ -29,9 +29,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  certification:
+  # Red Hat's reusable workflow runs the sanity versions as one matrix with
+  # fail-fast on, so a failure in one ansible-core version cancels the
+  # others. Calling it once per version keeps every version running.
+  # Each call also runs "Build & import" and "Lint production"; their
+  # results are the same in all three.
+  #
+  # Keep the version list in sync with the checker's README:
+  # https://github.com/ansible-collections/partner-certification-checker#tested-ansible-core-branches-and-python-versions
+  sanity-2-16:
+    name: ansible-core 2.16
     uses: ansible-collections/partner-certification-checker/.github/workflows/certification-reusable.yml@v7.0.0 # zizmor: ignore[unpinned-uses]
-    # Optional inputs, see:
-    # https://github.com/ansible-collections/partner-certification-checker#tested-ansible-core-branches-and-python-versions
-    # with:
-    #   skip-sanity-versions: 'stable-2.16'
+    with:
+      skip-sanity-versions: 'stable-2.18 stable-2.20'
+
+  sanity-2-18:
+    name: ansible-core 2.18
+    uses: ansible-collections/partner-certification-checker/.github/workflows/certification-reusable.yml@v7.0.0 # zizmor: ignore[unpinned-uses]
+    with:
+      skip-sanity-versions: 'stable-2.16 stable-2.20'
+
+  sanity-2-20:
+    name: ansible-core 2.20
+    uses: ansible-collections/partner-certification-checker/.github/workflows/certification-reusable.yml@v7.0.0 # zizmor: ignore[unpinned-uses]
+    with:
+      skip-sanity-versions: 'stable-2.16 stable-2.18'

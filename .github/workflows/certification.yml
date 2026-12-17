@@ -54,3 +54,57 @@ jobs:
     uses: ansible-collections/partner-certification-checker/.github/workflows/certification-reusable.yml@v7.0.0 # zizmor: ignore[unpinned-uses]
     with:
       skip-sanity-versions: 'stable-2.16 stable-2.18'
+
+  # Automation Hub also lints EDA plugins (extensions/eda/plugins) with ruff
+  # and pylint. galaxy-importer runs that step only inside its ansible-test
+  # container (entrypoint.sh, eda/tox.ini), and the partner checker above
+  # doesn't run that container, so the reusable workflow never runs it.
+  # The commands below match galaxy-importer's eda/tox.ini exactly. ruff and
+  # pylint are left unpinned, the same as Hub, so the daily schedule picks up
+  # new rules. Hub ignores the exit codes; this job fails so findings
+  # are fixed before upload.
+  eda-lint:
+    name: EDA plugin lint (ruff + pylint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the collection
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11 (same as the Hub ansible-test container)
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.11'
+
+      - name: Install ruff and pylint
+        run: pip install ruff pylint
+
+      - name: Run ruff on extensions/eda/plugins
+        run: |
+          if [ ! -d extensions/eda/plugins ]; then
+            echo "No EDA content found. Skipping."
+            exit 0
+          fi
+          ruff --version
+          ruff check --select ALL \
+            --ignore D100,D104,INP001,FA102,UP001,UP010,I001,FA100,PLR0913,E501 \
+            --output-format=github extensions/eda/plugins
+
+      - name: Run pylint on EDA event_source and event_filter plugins
+        # Run even if ruff failed, so one run reports both linters
+        if: ${{ !cancelled() }}
+        run: |
+          pylint --version
+          rc=0
+          for dir in event_source event_filter; do
+            path="extensions/eda/plugins/${dir}"
+            if ! compgen -G "${path}/*.py" > /dev/null; then
+              echo "No EDA ${dir} plugins found. Skipping."
+              continue
+            fi
+            echo "Running pylint on ${path}..."
+            pylint "${path}"/*.py --output-format=parseable -sn \
+              --disable R0801,E0401,C0103,R0913,R0902,R0903 || rc=1
+          done
+          exit "${rc}"
